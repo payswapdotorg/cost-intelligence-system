@@ -1,0 +1,29 @@
+# dependencies
+node_modules/
+
+# next.js
+.next/
+out/
+next-env.d.ts
+*.tsbuildinfo
+
+# production
+build/
+dist/
+
+# environment and secrets — never commit real values
+.env
+.env.*
+!.env.example
+
+# logs, misc
+*.log
+.DS_Store
+*.pem
+.vercel
+coverage/
+
+# local tools
+.turbo/
+.idea/
+.vscode/
