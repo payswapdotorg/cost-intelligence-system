@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Build
+        run: npm run build
+      - name: Secret scan (fail on committed tokens)
+        run: |
+          ! grep -rEI "(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-or-v1-[A-Za-z0-9]{20,}|napi_[A-Za-z0-9]{20,}|cfat_[A-Za-z0-9]{20,}|dtn_[A-Za-z0-9]{20,}|e2b_[A-Za-z0-9]{20,}|re_[A-Za-z0-9]{20,}|vcp_[A-Za-z0-9]{20,}|apify_api_[A-Za-z0-9]{20,}|oc_sk_[A-Za-z0-9_]{20,})" \
+            --exclude-dir=node_modules --exclude-dir=.next --exclude=package-lock.json .

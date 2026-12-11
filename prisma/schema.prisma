@@ -1,0 +1,522 @@
+// Cost & Commercial Intelligence System — Prisma schema (WAVE 0 DRAFT)
+//
+// This file implements a working draft subset of the target entity catalog
+// described in docs/DATABASE_SCHEMA.md. Migrations are introduced in Wave 1-2
+// alongside the historical ingestion pipeline. All money columns are Decimal
+// + currency; historical observations and version snapshots are append-only.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum ComponentLevel {
+  ATOMIC
+  COMPOSITE
+  TASK
+}
+
+enum ComponentCategory {
+  MATERIAL
+  LABOUR
+  EQUIPMENT
+  SERVICE
+}
+
+enum ComponentStatus {
+  DRAFT
+  IN_REVIEW
+  APPROVED
+  DEPRECATED
+}
+
+enum PriceCategory {
+  HISTORICAL
+  LATEST_OBSERVED
+  CURRENT_ESTIMATED
+  STANDARD
+  CUSTOMER
+  CONTRACTUAL
+  FORECAST
+  ACTUAL_COST
+}
+
+enum InputKind {
+  MATERIAL
+  LABOUR
+  EQUIPMENT
+  SERVICE
+}
+
+enum MethodType {
+  MANUAL
+  MECHANICAL
+  HYBRID
+}
+
+enum ProposalStatus {
+  DRAFT
+  UNDER_REVIEW
+  APPROVED
+  REJECTED
+  SUPERSEDED
+}
+
+enum ApprovalDecision {
+  APPROVED
+  REJECTED
+  REQUESTED_CHANGES
+}
+
+// ---------------------------------------------------------------------------
+// Identity & commercial
+// ---------------------------------------------------------------------------
+
+model Supplier {
+  id        String   @id @default(uuid())
+  name      String
+  location  String?
+  taxId     String?  @map("tax_id")
+  notes     String?
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  priceObservations PriceObservation[]
+
+  @@map("suppliers")
+}
+
+model Customer {
+  id        String   @id @default(uuid())
+  name      String
+  industry  String?
+  notes     String?
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  projects          Project[]
+  priceObservations PriceObservation[]
+
+  @@map("customers")
+}
+
+model Project {
+  id        String    @id @default(uuid())
+  code      String?   @unique
+  name      String
+  location  String?
+  customerId String?  @map("customer_id")
+  status    String    @default("ACTIVE")
+  startedAt DateTime? @map("started_at")
+  endedAt   DateTime? @map("ended_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+
+  customer          Customer?         @relation(fields: [customerId], references: [id])
+  priceObservations PriceObservation[]
+  boqs              Boq[]
+  actuals           ProjectActual[]
+
+  @@map("projects")
+}
+
+// Configurable commercial rules — never hardcoded in formulas (mandate 9.1).
+model CommercialProfile {
+  id                String   @id @default(uuid())
+  name              String
+  minGrossMargin    Decimal  @map("min_gross_margin")
+  targetGrossMargin Decimal  @map("target_gross_margin")
+  overheadRate      Decimal? @map("overhead_rate")
+  riskAllowanceRate Decimal? @map("risk_allowance_rate")
+  approvalThreshold Decimal? @map("approval_threshold")
+  effectiveFrom     DateTime @map("effective_from")
+  effectiveTo       DateTime? @map("effective_to")
+  createdAt         DateTime @default(now()) @map("created_at")
+
+  @@map("commercial_profiles")
+}
+
+// VAT / NHIL / GETFUND etc. are DATA, not code (mandate 9.1).
+model TaxProfile {
+  id            String    @id @default(uuid())
+  name          String
+  country       String    @default("GH")
+  lineItems     Json      @map("line_items")
+  effectiveFrom DateTime  @map("effective_from")
+  effectiveTo   DateTime? @map("effective_to")
+  createdAt     DateTime  @default(now()) @map("created_at")
+
+  @@map("tax_profiles")
+}
+
+// ---------------------------------------------------------------------------
+// Components
+// ---------------------------------------------------------------------------
+
+model Component {
+  id           String            @id @default(uuid())
+  code         String?           @unique
+  name         String
+  description  String?
+  level        ComponentLevel
+  category     ComponentCategory
+  subcategory  String?
+  standardUnit String            @map("standard_unit")
+  specs        Json?
+  status       ComponentStatus   @default(DRAFT)
+  currentPrice Decimal?          @map("current_price")
+  priceCurrency String?          @map("price_currency")
+  createdAt    DateTime          @default(now()) @map("created_at")
+  updatedAt    DateTime          @updatedAt @map("updated_at")
+
+  aliases           ComponentAlias[]
+  priceObservations PriceObservation[]
+  recipeInputs      RecipeInput[]
+  boqItems          BoqItem[]
+
+  @@index([category, status])
+  @@index([name])
+  @@map("components")
+}
+
+model ComponentAlias {
+  id          String @id @default(uuid())
+  componentId String @map("component_id")
+  alias       String
+
+  component Component @relation(fields: [componentId], references: [id], onDelete: Cascade)
+
+  @@index([alias])
+  @@map("component_aliases")
+}
+
+model UnitConversion {
+  id          String  @id @default(uuid())
+  fromUnit    String  @map("from_unit")
+  toUnit      String  @map("to_unit")
+  factor      Decimal
+  componentId String? @map("component_id")
+
+  @@map("unit_conversions")
+}
+
+// ---------------------------------------------------------------------------
+// Pricing (append-only observations — never overwrite history, mandate 8)
+// ---------------------------------------------------------------------------
+
+model PriceObservation {
+  id                String        @id @default(uuid())
+  componentId       String        @map("component_id")
+  supplierId        String?       @map("supplier_id")
+  customerId        String?       @map("customer_id")
+  projectId         String?       @map("project_id")
+  observedAt        DateTime?     @map("observed_at")
+  location          String?
+  quantity          Decimal?
+  unit              String?
+  currency          String
+  unitPrice         Decimal       @map("unit_price")
+  taxInclusive      Boolean?      @map("tax_inclusive")
+  category          PriceCategory
+  sourceDocumentId  String?       @map("source_document_id")
+  extractionRecordId String?      @map("extraction_record_id")
+  verificationStatus String?      @map("verification_status")
+  confidence        Decimal?
+  notes             String?
+  createdAt         DateTime      @default(now()) @map("created_at")
+
+  component      Component       @relation(fields: [componentId], references: [id])
+  supplier       Supplier?       @relation(fields: [supplierId], references: [id])
+  customer       Customer?       @relation(fields: [customerId], references: [id])
+  project        Project?        @relation(fields: [projectId], references: [id])
+  sourceDocument SourceDocument? @relation(fields: [sourceDocumentId], references: [id])
+
+  @@index([componentId, observedAt])
+  @@map("price_observations")
+}
+
+// ---------------------------------------------------------------------------
+// Recipes & methods
+// ---------------------------------------------------------------------------
+
+model Recipe {
+  id              String   @id @default(uuid())
+  componentId     String?  @map("component_id")
+  name            String
+  description     String?
+  status          ComponentStatus @default(DRAFT)
+  currentVersion  Int?     @map("current_version")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  versions RecipeVersion[]
+  methods  AlternativeMethod[]
+
+  @@index([componentId])
+  @@map("recipes")
+}
+
+// Immutable per version — previously generated BOQs pin a version (mandate 5.2).
+model RecipeVersion {
+  id              String   @id @default(uuid())
+  recipeId        String   @map("recipe_id")
+  version         Int
+  coefficients    Json
+  formulas        Json?
+  technicalParams Json?    @map("technical_params")
+  conditions      Json?
+  changeReason    String?  @map("change_reason")
+  evidence        String?
+  approver        String?
+  approvedAt      DateTime? @map("approved_at")
+  effectiveFrom   DateTime? @map("effective_from")
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  recipe  Recipe        @relation(fields: [recipeId], references: [id], onDelete: Cascade)
+  inputs  RecipeInput[]
+  methods AlternativeMethod[]
+  boqItems BoqItem[]
+
+  @@unique([recipeId, version])
+  @@map("recipe_versions")
+}
+
+model RecipeInput {
+  id               String    @id @default(uuid())
+  recipeVersionId  String    @map("recipe_version_id")
+  inputComponentId String    @map("input_component_id")
+  kind             InputKind
+  quantityCoefficient Decimal @map("quantity_coefficient")
+  unit             String
+  wasteCoefficient Decimal?  @map("waste_coefficient")
+  notes            String?
+
+  recipeVersion RecipeVersion @relation(fields: [recipeVersionId], references: [id], onDelete: Cascade)
+  inputComponent Component     @relation(fields: [inputComponentId], references: [id])
+
+  @@index([recipeVersionId])
+  @@index([inputComponentId])
+  @@map("recipe_inputs")
+}
+
+model AlternativeMethod {
+  id              String     @id @default(uuid())
+  recipeId        String     @map("recipe_id")
+  recipeVersionId String?    @map("recipe_version_id")
+  methodType      MethodType
+  feasibility     Json?
+  notes           String?
+
+  recipe        Recipe         @relation(fields: [recipeId], references: [id])
+  recipeVersion RecipeVersion? @relation(fields: [recipeVersionId], references: [id])
+
+  @@index([recipeId])
+  @@map("alternative_methods")
+}
+
+model ProductivityObservation {
+  id              String    @id @default(uuid())
+  recipeVersionId String?   @map("recipe_version_id")
+  componentId     String?   @map("component_id")
+  projectId       String?   @map("project_id")
+  observedRate    Decimal   @map("observed_rate")
+  unit            String
+  sourceType      String    @map("source_type")
+  observedAt      DateTime? @map("observed_at")
+  notes           String?
+  createdAt       DateTime  @default(now()) @map("created_at")
+
+  @@map("productivity_observations")
+}
+
+// ---------------------------------------------------------------------------
+// BOQ
+// ---------------------------------------------------------------------------
+
+model Boq {
+  id              String   @id @default(uuid())
+  projectId       String?  @map("project_id")
+  code            String?  @unique
+  title           String
+  status          String   @default("DRAFT")
+  currentVersion  Int      @default(1) @map("current_version")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  project  Project?     @relation(fields: [projectId], references: [id])
+  versions BoqVersion[]
+
+  @@map("boqs")
+}
+
+// Immutable snapshot — old BOQs stay reproducible after price changes (Test J).
+model BoqVersion {
+  id          String    @id @default(uuid())
+  boqId       String    @map("boq_id")
+  version     Int
+  snapshot    Json
+  status      String    @default("DRAFT")
+  approvedAt  DateTime? @map("approved_at")
+  approvedBy  String?   @map("approved_by")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  boq   Boq       @relation(fields: [boqId], references: [id], onDelete: Cascade)
+  items BoqItem[]
+
+  @@unique([boqId, version])
+  @@map("boq_versions")
+}
+
+model BoqItem {
+  id              String    @id @default(uuid())
+  boqVersionId    String    @map("boq_version_id")
+  itemNo          String    @map("item_no")
+  description     String
+  unit            String
+  quantity        Decimal
+  rate            Decimal
+  amount          Decimal
+  componentId     String?   @map("component_id")
+  recipeVersionId String?   @map("recipe_version_id")
+  breakdown       Json?
+  assumptions     Json?
+
+  boqVersion    BoqVersion     @relation(fields: [boqVersionId], references: [id], onDelete: Cascade)
+  component     Component?     @relation(fields: [componentId], references: [id])
+  recipeVersion RecipeVersion? @relation(fields: [recipeVersionId], references: [id])
+
+  @@index([boqVersionId])
+  @@map("boq_items")
+}
+
+// ---------------------------------------------------------------------------
+// Ingestion & provenance
+// ---------------------------------------------------------------------------
+
+model SourceDocument {
+  id         String   @id @default(uuid())
+  filename   String
+  storageKey String   @unique @map("storage_key")
+  mimeType   String   @map("mime_type")
+  sizeBytes  Int?     @map("size_bytes")
+  sha256     String?
+  uploadedBy String?  @map("uploaded_by")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  priceObservations PriceObservation[]
+  extractions       ExtractionRecord[]
+
+  @@map("source_documents")
+}
+
+model ExtractionRecord {
+  id              String   @id @default(uuid())
+  sourceDocumentId String  @map("source_document_id")
+  sheet            String?
+  cellRef          String? @map("cell_ref")
+  rawText          String? @map("raw_text")
+  extracted        Json
+  formula          String?
+  confidence       Decimal?
+  verificationStatus String @default("UNREVIEWED") @map("verification_status")
+  reviewedBy       String? @map("reviewed_by")
+  createdAt        DateTime @default(now()) @map("created_at")
+
+  sourceDocument SourceDocument @relation(fields: [sourceDocumentId], references: [id], onDelete: Cascade)
+
+  @@index([sourceDocumentId])
+  @@map("extraction_records")
+}
+
+// ---------------------------------------------------------------------------
+// Governance
+// ---------------------------------------------------------------------------
+
+model ChangeProposal {
+  id         String         @id @default(uuid())
+  kind       String
+  targetType String         @map("target_type")
+  targetId   String         @map("target_id")
+  payload    Json
+  reason     String?
+  status     ProposalStatus @default(DRAFT)
+  createdBy  String?        @map("created_by")
+  createdAt  DateTime       @default(now()) @map("created_at")
+
+  approvals ApprovalRecord[]
+
+  @@index([targetType, targetId])
+  @@map("change_proposals")
+}
+
+model ApprovalRecord {
+  id          String           @id @default(uuid())
+  proposalId  String?          @map("proposal_id")
+  approver    String?
+  decision    ApprovalDecision
+  comment     String?
+  decidedAt   DateTime         @default(now()) @map("decided_at")
+
+  proposal ChangeProposal? @relation(fields: [proposalId], references: [id])
+
+  @@map("approval_records")
+}
+
+model AuditLog {
+  id         String   @id @default(uuid())
+  actor      String?
+  action     String
+  entityType String   @map("entity_type")
+  entityId   String   @map("entity_id")
+  before     Json?
+  after      Json?
+  at         DateTime @default(now()) @map("at")
+
+  @@index([entityType, entityId, at])
+  @@map("audit_logs")
+}
+
+// ---------------------------------------------------------------------------
+// Performance learning
+// ---------------------------------------------------------------------------
+
+model ProjectActual {
+  id           String   @id @default(uuid())
+  projectId    String?  @map("project_id")
+  componentId  String?  @map("component_id")
+  kind         InputKind
+  quantity     Decimal
+  unit         String
+  amount       Decimal
+  currency     String
+  spentAt      DateTime? @map("spent_at")
+  source       String?
+  notes        String?
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  project Project? @relation(fields: [projectId], references: [id])
+
+  @@index([projectId])
+  @@map("project_actuals")
+}
+
+model PerformanceObservation {
+  id              String   @id @default(uuid())
+  projectId       String?  @map("project_id")
+  recipeVersionId String?  @map("recipe_version_id")
+  metric          String
+  plannedValue    Decimal? @map("planned_value")
+  actualValue     Decimal? @map("actual_value")
+  variance        Json?
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  @@map("performance_observations")
+}
